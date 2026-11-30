@@ -8,15 +8,18 @@ from langdetect import LangDetectException, detect
 from langgraph.graph import END, StateGraph
 from sqlalchemy.orm import Session
 
-from app.agent.llm import get_chat_provider
+from app.agent.llm import ToolCall, get_chat_provider
 from app.agent.prompts import (
     GENERATE_SYSTEM_PROMPT,
     GENERATE_USER_TEMPLATE,
     GRADE_SYSTEM_PROMPT,
     GRADE_USER_TEMPLATE,
+    PLAN_SYSTEM_PROMPT,
+    PLAN_USER_TEMPLATE,
     STRICT_RETRY_SYSTEM_SUFFIX,
     format_excerpts,
 )
+from app.agent.tools import CorpusTools
 from app.config import get_settings
 from app.ingestion.embeddings import get_embedding_provider
 from app.retrieval.vector_store import RetrievedChunk, similarity_search
@@ -36,6 +39,12 @@ class RagState(TypedDict, total=False):
     language: str
     top_k: int
     document_ids: list[uuid.UUID] | None
+    # planning loop (tool calling)
+    messages: list[dict[str, Any]]          # provider-neutral history: user / assistant(+tool_calls) / tool
+    pending_tool_calls: list[ToolCall]
+    tool_rounds: int
+    tool_trace: list[dict[str, Any]]        # one entry per tool call made, logged with the query
+    # retrieval -> answer
     retrieved: list[RetrievedChunk]
     graded: list[RetrievedChunk]
     generation: str
@@ -49,9 +58,20 @@ def _lang_name(code: str) -> str:
     return _LANG_NAMES.get(code.lower(), code)
 
 
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return value
+
+
 def build_graph(db: Session):
     chat = get_chat_provider()
     embedder = get_embedding_provider()
+    tools = CorpusTools(db, embedder)
 
     def detect_language_node(state: RagState) -> RagState:
         try:
@@ -60,6 +80,61 @@ def build_graph(db: Session):
             code = "en"
         return {"language": code}
 
+    # ---- planning: the model decides how to retrieve, through tools ------------------------
+    def plan_node(state: RagState) -> RagState:
+        """One assistant turn with the tools offered. Tool calls go to tools_node; a turn without
+        tool calls ends the planning loop. Any failure here falls back to plain retrieval."""
+        messages = list(state.get("messages") or [])
+        if not messages:
+            scope = ""
+            if state.get("document_ids"):
+                scope = " Only these document ids are in scope: " + ", ".join(str(d) for d in state["document_ids"]) + "."
+            messages.append({"role": "user", "content": PLAN_USER_TEMPLATE.format(
+                question=state["question"], language=_lang_name(state.get("language", "en")), scope=scope)})
+        try:
+            turn = chat.complete_with_tools(PLAN_SYSTEM_PROMPT, messages, tools.specs(), max_tokens=600, temperature=0.0)
+        except Exception as e:  # noqa: BLE001 - never let planning take the whole query down
+            logger.warning("Planner call failed (%s); falling back to plain retrieval", e)
+            return {"messages": messages, "pending_tool_calls": []}
+        calls = list(turn.tool_calls)[: settings.tool_max_calls_per_round]
+        messages.append({"role": "assistant", "content": turn.text, "tool_calls": calls})
+        return {"messages": messages, "pending_tool_calls": calls}
+
+    def tools_node(state: RagState) -> RagState:
+        """Run the calls the planner made; merge any passages they return into `retrieved` (deduplicated), hand
+        the results back to the model, and keep a trace for the query log."""
+        messages = list(state.get("messages") or [])
+        retrieved = list(state.get("retrieved") or [])
+        seen = {c.chunk_id for c in retrieved}
+        trace = list(state.get("tool_trace") or [])
+        round_no = state.get("tool_rounds", 0) + 1
+        for call in state.get("pending_tool_calls") or []:
+            args = dict(call.arguments)
+            if state.get("document_ids") and call.name == "search_corpus" and not args.get("document_ids"):
+                args["document_ids"] = state["document_ids"]      # the API caller's scope always applies
+            result = tools.run(call.name, args)
+            for c in result.chunks:
+                if c.chunk_id not in seen:
+                    seen.add(c.chunk_id)
+                    retrieved.append(c)
+            messages.append({"role": "tool", "tool_call_id": call.id, "name": call.name, "content": result.text})
+            trace.append({"round": round_no, "tool": call.name, "arguments": _jsonable(args),
+                          "chunks": len(result.chunks), "error": result.error})
+            logger.info("tool %s(%s) -> %d chunks%s", call.name, _jsonable(call.arguments), len(result.chunks),
+                        f" (error: {result.error})" if result.error else "")
+        return {"messages": messages, "retrieved": retrieved, "tool_trace": trace, "tool_rounds": round_no, "pending_tool_calls": []}
+
+    def after_plan(state: RagState) -> str:
+        if state.get("pending_tool_calls") and state.get("tool_rounds", 0) < settings.tool_max_rounds:
+            return "tools"
+        return "grade" if state.get("retrieved") else "retrieve"
+
+    def after_tools(state: RagState) -> str:
+        if state.get("tool_rounds", 0) < settings.tool_max_rounds:
+            return "plan"
+        return "grade" if state.get("retrieved") else "retrieve"
+
+    # ---- retrieval -> grade -> generate -> check -> cite (unchanged) -----------------------
     def retrieve_node(state: RagState) -> RagState:
         query_vec = embedder.embed([state["question"]])[0]
         retrieved = similarity_search(
@@ -164,6 +239,8 @@ def build_graph(db: Session):
 
     graph = StateGraph(RagState)
     graph.add_node("detect_language", detect_language_node)
+    graph.add_node("plan", plan_node)
+    graph.add_node("tools", tools_node)
     graph.add_node("retrieve", retrieve_node)
     graph.add_node("grade", grade_node)
     graph.add_node("generate", generate_node)
@@ -172,7 +249,13 @@ def build_graph(db: Session):
     graph.add_node("format_citations", format_citations_node)
 
     graph.set_entry_point("detect_language")
-    graph.add_edge("detect_language", "retrieve")
+    graph.add_conditional_edges(
+        "detect_language",
+        lambda _state: "plan" if settings.enable_tool_calling else "retrieve",
+        {"plan": "plan", "retrieve": "retrieve"},
+    )
+    graph.add_conditional_edges("plan", after_plan, {"tools": "tools", "grade": "grade", "retrieve": "retrieve"})
+    graph.add_conditional_edges("tools", after_tools, {"plan": "plan", "grade": "grade", "retrieve": "retrieve"})
     graph.add_edge("retrieve", "grade")
     graph.add_edge("grade", "generate")
     graph.add_edge("generate", "check_faithfulness")
@@ -199,6 +282,8 @@ def answer_question(
         "document_ids": document_ids,
         "retry_count": 0,
         "retried": False,
+        "tool_rounds": 0,
+        "tool_trace": [],
     }
     if language_override:
         initial["language"] = language_override

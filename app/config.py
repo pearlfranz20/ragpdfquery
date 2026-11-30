@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 8
     retrieval_min_similarity: float = 0.25
 
+    # Tool calling: the planner decides how to retrieve (search / list documents / read pages)
+    enable_tool_calling: bool = True
+    tool_max_rounds: int = 3            # plan -> tools -> plan ... at most this many tool rounds
+    tool_max_calls_per_round: int = 2
+    tool_max_top_k: int = 20
+    tool_max_pages: int = 10
+
     # Hallucination / eval
     enable_inline_faithfulness_check: bool = True
     faithfulness_threshold: float = 0.6
