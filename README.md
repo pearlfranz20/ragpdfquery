@@ -2,7 +2,8 @@
 
 A production-shaped Retrieval-Augmented Generation system for asking questions
 over a corpus of thousands of PDFs, with tool-calling retrieval, citations,
-multilingual support, hallucination scoring, and an admin dashboard.
+multilingual support, hallucination scoring, an admin dashboard, and an MCP
+server that exposes the corpus to any MCP client.
 
 ## Architecture
 
@@ -26,6 +27,10 @@ Question ─▶ FastAPI ─▶ LangGraph Agent ─▶ Answer + Citations
                      Streamlit Admin Dashboard
                      (ingestion status, eval runs,
                       corpus stats, query tester)
+
+                     MCP server (app/mcp_server.py)
+                     (same tools + ask, for Claude
+                      Desktop / Claude Code / Cursor)
 ```
 
 ### Why these choices
@@ -64,6 +69,7 @@ app/
   models.py             # ORM models (documents, chunks, jobs, eval_runs)
   schemas.py            # Pydantic request/response models
   main.py                # FastAPI app entrypoint
+  mcp_server.py           # MCP server: the agent's tools + ask, over stdio or HTTP
   ingestion/
     extract.py           # PDF text/layout extraction (Textract + local fallback)
     language.py           # per-page language detection
@@ -120,6 +126,10 @@ curl -X POST localhost:8000/query -H 'Content-Type: application/json' \
 
 # admin dashboard
 streamlit run dashboard/streamlit_app.py
+
+# MCP server (stdio, for a desktop client) or as an HTTP service
+python -m app.mcp_server
+python -m app.mcp_server --transport streamable-http --port 8765
 
 # offline eval
 python scripts/run_eval.py
@@ -198,6 +208,42 @@ Design notes:
   deltas, so the feature is measured rather than assumed. Multi-part, scoped
   and page-specific golden cases (`scripts/generate_golden_dataset.py` can
   seed them from your own corpus) are where the difference shows.
+
+## MCP server
+
+`app/mcp_server.py` serves the corpus over the Model Context Protocol so an
+MCP client can use it as a knowledge source. It registers the planner's three
+tools (`search_corpus`, `list_documents`, `get_document_pages`; one definition
+in `app/agent/tools.py`, same validation and caps), an `ask` tool that runs the
+whole agent and returns the cited answer, the faithfulness score and the tool
+trace as JSON, and a `corpus://documents` resource.
+
+Transports: stdio (the default; what desktop clients launch), `sse`, and
+`streamable-http` (`/mcp`). `docker compose up mcp` runs it as a service on
+port 8765 next to the database.
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "ragpdfquery": {
+      "command": "python",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "/path/to/ragpdfquery",
+      "env": {"DATABASE_URL": "postgresql+psycopg://rag:rag@localhost:5432/rag", "OPENAI_API_KEY": "sk-..."}
+    }
+  }
+}
+```
+
+Claude Code: `claude mcp add ragpdfquery -- python -m app.mcp_server` from the
+project directory, or `claude mcp add --transport http ragpdfquery http://localhost:8765/mcp`
+against the compose service.
+
+Over stdio the protocol owns stdout, so the server logs to stderr and nothing
+else may print; tool errors are returned as text the client can read, the
+same way the in-process planner gets them.
 
 ## Chunking strategies
 

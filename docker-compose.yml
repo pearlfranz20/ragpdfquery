@@ -31,6 +31,18 @@ services:
       db:
         condition: service_healthy
 
+  mcp:
+    build: .
+    command: python -m app.mcp_server --transport streamable-http --host 0.0.0.0 --port 8765
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://rag:rag@db:5432/rag
+    ports:
+      - "8765:8765"
+    depends_on:
+      db:
+        condition: service_healthy
+
   dashboard:
     build: .
     command: streamlit run dashboard/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
