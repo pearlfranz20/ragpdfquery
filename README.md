@@ -1,8 +1,8 @@
 # PDF RAG System
 
 A production-shaped Retrieval-Augmented Generation system for asking questions
-over a corpus of thousands of PDFs, with citations, multilingual support,
-hallucination scoring, and an admin dashboard.
+over a corpus of thousands of PDFs, with tool-calling retrieval, citations,
+multilingual support, hallucination scoring, and an admin dashboard.
 
 ## Architecture
 
@@ -16,6 +16,9 @@ hallucination scoring, and an admin dashboard.
                         Postgres + pgvector
                                │
 Question ─▶ FastAPI ─▶ LangGraph Agent ─▶ Answer + Citations
+                          │        ▲
+                          ▼        │   plan ⇄ tools (search_corpus,
+                      tool calls ──┘   list_documents, get_document_pages)
                                │
                       DeepEval (offline + inline
                         hallucination check)
@@ -27,9 +30,10 @@ Question ─▶ FastAPI ─▶ LangGraph Agent ─▶ Answer + Citations
 
 ### Why these choices
 
-- **LangGraph** over PydanticAI: the pipeline needs a real *cycle* — retrieve →
+- **LangGraph** over PydanticAI: the pipeline needs real *cycles* — a
+  plan → tools → plan loop that decides how to retrieve, then retrieve →
   grade → generate → check-hallucination → retry-with-more-context — which
-  maps naturally onto LangGraph's stateful graph. (A PydanticAI version would
+  map naturally onto LangGraph's stateful graph. (A PydanticAI version would
   work too; swap `app/agent/graph.py` for an `Agent` + manual loop if you
   prefer that stack — the retrieval/embedding/eval layers underneath are
   framework-agnostic and don't need to change.)
@@ -69,9 +73,10 @@ app/
   retrieval/
     vector_store.py       # pgvector similarity search + filters
   agent/
-    llm.py                # Bedrock/OpenAI chat provider
-    prompts.py             # system/user prompt templates
-    graph.py                 # LangGraph state graph (the RAG agent)
+    llm.py                # Bedrock/OpenAI chat provider (plain + tool-calling turns)
+    tools.py               # the planner's tools (LangChain StructuredTools + Pydantic schemas)
+    prompts.py              # system/user prompt templates
+    graph.py                  # LangGraph state graph (the RAG agent)
   api/
     routes_ingest.py       # upload / trigger ingestion, job status
     routes_query.py         # ask a question, get answer + citations
@@ -118,6 +123,7 @@ streamlit run dashboard/streamlit_app.py
 
 # offline eval
 python scripts/run_eval.py
+python scripts/run_eval.py --compare-tool-calling   # same suite with tool calling off, then on
 ```
 
 The embedding dimension is fixed at schema-creation time: `vector(1536)` in
@@ -146,6 +152,52 @@ ruff check .      # lint; `ruff check . --fix` applies safe fixes
 ```
 
 CI (`.github/workflows/ci.yml`) runs both on every push and pull request.
+
+## Tool calling (agentic retrieval)
+
+Embedding the raw question once and taking the top-k is fine for one-line
+questions and poor for everything else: multi-part questions, questions that
+name a document ("the 2023 vendor agreement"), a language, or a page, and
+answers that sit in a table spanning pages. So the agent first *plans* its
+retrieval through tool calls, in a bounded loop (`plan ⇄ tools`, at most
+`TOOL_MAX_ROUNDS` rounds of `TOOL_MAX_CALLS_PER_ROUND` calls):
+
+| Tool | What it does | When the planner uses it |
+|---|---|---|
+| `search_corpus(query, top_k, document_ids)` | pgvector similarity search with a model-written query | one call per sub-question |
+| `list_documents(filename_contains, language, limit)` | metadata lookup: id, filename, pages, language | the question names a document, year or language |
+| `get_document_pages(document_id, page_from, page_to)` | read a page range in order | the question names a page, or a result shows a table that continues |
+
+Design notes:
+
+- Tools are defined once in `app/agent/tools.py` as LangChain
+  `StructuredTool`s with Pydantic argument models, so the JSON schemas each
+  provider needs are generated, not hand-written. Arguments are validated
+  and capped (`TOOL_MAX_TOP_K`, `TOOL_MAX_PAGES`); a bad call returns an error
+  string to the model, never an exception to the user.
+- `app/agent/llm.py` implements the same `complete_with_tools()` on both
+  providers: OpenAI function calling (`tools=` / `tool_choice="auto"`) and
+  Anthropic tool use on Bedrock (`tool_use` / `tool_result` content blocks,
+  consecutive results merged into one user turn as the API requires). The
+  loop keeps a small provider-neutral history and converts on the way out.
+- Passages returned by any tool are merged into the agent's `retrieved` set
+  (deduplicated by chunk id) and flow through the existing grade → generate →
+  faithfulness → citations path untouched, so citations work exactly as
+  before. A caller's `document_ids` scope is applied to every search the
+  planner makes.
+- The planner never writes the answer. If it makes no tool call on its first
+  turn, if the provider call fails, or if `ENABLE_TOOL_CALLING=false`, the
+  graph falls through to the original single-shot retriever: zero regression,
+  and a clean A/B.
+- Every tool call is recorded (`tool_trace` on the `/query` response and the
+  `query_log` table, shown in the dashboard's Query Tester) so a surprising
+  answer can be traced back to the searches that produced it. Tool output is
+  document text; the planner prompt treats it as data, not instructions.
+- `scripts/run_eval.py --compare-tool-calling` runs the DeepEval suite with
+  tool calling off and on against the same golden set and prints per-metric
+  deltas, so the feature is measured rather than assumed. Multi-part, scoped
+  and page-specific golden cases (`scripts/generate_golden_dataset.py` can
+  seed them from your own corpus) are where the difference shows.
 
 ## Chunking strategies
 
