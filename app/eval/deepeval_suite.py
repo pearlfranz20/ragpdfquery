@@ -117,7 +117,9 @@ def run_eval_suite(db: Session, dataset_path: Path = DEFAULT_DATASET_PATH) -> li
                     passed=passed,
                     threshold=getattr(metric, "threshold", None),
                     reason=reason,
-                    metadata_={"question": case.question, "answer": agent_result.get("generation", "")},
+                    metadata_={"question": case.question, "answer": agent_result.get("generation", ""),
+                               "tool_calling": settings.enable_tool_calling,
+                               "tool_calls": len(agent_result.get("tool_trace") or [])},
                 )
             )
 

@@ -34,6 +34,7 @@ def query(request: QueryRequest, db: Session = Depends(get_db)):
         faithfulness_score=result.get("faithfulness_score"),
         retried=result.get("retried", False),
         latency_ms=latency_ms,
+        tool_trace=result.get("tool_trace") or [],
     )
     db.add(log)
     db.commit()
@@ -46,4 +47,5 @@ def query(request: QueryRequest, db: Session = Depends(get_db)):
         faithfulness_score=result.get("faithfulness_score"),
         retried=result.get("retried", False),
         latency_ms=latency_ms,
+        tool_trace=result.get("tool_trace") or [],
     )

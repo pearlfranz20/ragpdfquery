@@ -84,6 +84,13 @@ with tab_query:
             for i, c in enumerate(data["citations"], start=1):
                 with st.expander(f"[{i}] {c['filename']} — page {c['page_number']}"):
                     st.write(c["snippet"])
+
+            if data.get("tool_trace"):
+                st.markdown("### Retrieval plan (tool calls)")
+                for t in data["tool_trace"]:
+                    args = ", ".join(f"{k}={v!r}" for k, v in (t.get("arguments") or {}).items())
+                    note = f"  —  error: {t['error']}" if t.get("error") else f"  →  {t.get('chunks', 0)} passages"
+                    st.code(f"round {t['round']}: {t['tool']}({args}){note}", language="text")
         else:
             st.error(resp.text)
 

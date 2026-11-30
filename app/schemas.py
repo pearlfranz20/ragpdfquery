@@ -19,6 +19,14 @@ class Citation(BaseModel):
     snippet: str
 
 
+class ToolTraceEntry(BaseModel):
+    round: int
+    tool: str
+    arguments: dict
+    chunks: int
+    error: str | None = None
+
+
 class QueryResponse(BaseModel):
     question: str
     answer: str
@@ -27,6 +35,7 @@ class QueryResponse(BaseModel):
     faithfulness_score: float | None
     retried: bool
     latency_ms: int
+    tool_trace: list[ToolTraceEntry] = []       # how the planner retrieved (empty when tool calling is off)
 
 
 class DocumentOut(BaseModel):

@@ -85,6 +85,7 @@ class QueryLog(Base):
     faithfulness_score: Mapped[float | None] = mapped_column(Float)
     retried: Mapped[bool] = mapped_column(Boolean, default=False)
     latency_ms: Mapped[int | None] = mapped_column(Integer)
+    tool_trace: Mapped[list | None] = mapped_column(JSONB)      # the planner's tool calls (see app/agent/tools.py)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

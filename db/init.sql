@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS query_log (
     faithfulness_score  DOUBLE PRECISION,
     retried             BOOLEAN DEFAULT FALSE,
     latency_ms          INTEGER,
+    tool_trace          JSONB,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
